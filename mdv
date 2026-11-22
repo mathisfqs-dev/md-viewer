@@ -1,0 +1,22 @@
+#!/bin/bash
+# mdv — open Markdown files in MDViewer.
+# Usage: mdv [file.md ...]
+set -euo pipefail
+
+for candidate in "$HOME/Applications/MDViewer.app" "/Applications/MDViewer.app" \
+                 "$(dirname "$(readlink -f "$0")")/build/MDViewer.app"; do
+  if [ -d "$candidate" ]; then APP="$candidate"; break; fi
+done
+if [ -z "${APP:-}" ]; then
+  echo "mdv: MDViewer.app not found (run ./install.sh)" >&2
+  exit 1
+fi
+
+for f in "$@"; do
+  if [ ! -f "$f" ]; then
+    echo "mdv: $f: no such file" >&2
+    exit 1
+  fi
+done
+
+exec open -a "$APP" "$@"

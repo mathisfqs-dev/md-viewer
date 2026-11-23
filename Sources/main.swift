@@ -3,6 +3,8 @@ import UniformTypeIdentifiers
 import WebKit
 
 let markdownExtensions: Set<String> = ["md", "markdown", "mdown", "mkd", "mkdn", "txt"]
+let htmlExtensions: Set<String> = ["html", "htm"]
+let supportedExtensions: Set<String> = markdownExtensions.union(htmlExtensions)
 
 // MARK: - Web view
 
@@ -58,6 +60,7 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
 struct Comment {
     let start: Int
     let end: Int
+    let selector: String
     let text: String
     let note: String
 }
@@ -66,6 +69,10 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, WKNa
                                       WKScriptMessageHandler, NSMenuItemValidation {
     let fileURL: URL
     var onClose: ((DocumentWindowController) -> Void)?
+
+    private var isHTML: Bool {
+        htmlExtensions.contains(fileURL.pathExtension.lowercased())
+    }
 
     private let webView: WKWebView
     private let pageURL: URL
@@ -92,7 +99,8 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, WKNa
         self.fileURL = fileURL
         pageURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("mdviewer-\(UUID().uuidString).html")
-        webView = CommentableWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        let config = WKWebViewConfiguration()
+        webView = CommentableWebView(frame: .zero, configuration: config)
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 880, height: 900),
@@ -107,7 +115,12 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, WKNa
 
         window.delegate = self
         webView.navigationDelegate = self
-        webView.configuration.userContentController.add(WeakScriptMessageHandler(self), name: "mdv")
+        let ucc = webView.configuration.userContentController
+        ucc.add(WeakScriptMessageHandler(self), name: "mdv")
+        if isHTML {
+            let scriptSource = "window.__mdvCommentStyles = \(jsString(commentStyles));\n\(commentScript)"
+            ucc.addUserScript(WKUserScript(source: scriptSource, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        }
         loadPage()
         watch()
     }
@@ -130,6 +143,12 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, WKNa
     }
 
     private func loadPage() {
+        if isHTML {
+            shownData = try? Data(contentsOf: fileURL)
+            revision += 1
+            webView.loadFileURL(fileURL, allowingReadAccessTo: URL(fileURLWithPath: "/"))
+            return
+        }
         let base = fileURL.deletingLastPathComponent().absoluteString
         let body = renderedBody() // updates `revision`
         let html = """
@@ -148,6 +167,12 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, WKNa
 
     /// Swaps the content in place so the scroll position is kept.
     @objc func reloadDocument(_ sender: Any?) {
+        if isHTML {
+            shownData = try? Data(contentsOf: fileURL)
+            revision += 1
+            webView.reload()
+            return
+        }
         guard pageLoaded else { return loadPage() }
         let body = renderedBody() // updates `revision`
         webView.evaluateJavaScript("""
@@ -232,10 +257,15 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, WKNa
             NSPasteboard.general.setString(body["text"] as? String ?? "", forType: .string)
             return
         case "add":
-            guard let start = body["start"] as? Int, let end = body["end"] as? Int,
-                  let text = body["text"] as? String, let note = body["note"] as? String else { return }
-            let lines = narrowedLines(start: start, end: end, selection: text)
-            comments.append(Comment(start: lines.lowerBound, end: lines.upperBound, text: text, note: note))
+            guard let text = body["text"] as? String, let note = body["note"] as? String else { return }
+            let selector = (body["selector"] as? String) ?? ""
+            if !selector.isEmpty {
+                comments.append(Comment(start: 0, end: 0, selector: selector, text: text, note: note))
+            } else {
+                guard let start = body["start"] as? Int, let end = body["end"] as? Int else { return }
+                let lines = narrowedLines(start: start, end: end, selection: text)
+                comments.append(Comment(start: lines.lowerBound, end: lines.upperBound, selector: "", text: text, note: note))
+            }
             undoBuffer = nil
         case "delete":
             guard let index = body["index"] as? Int, comments.indices.contains(index) else { return }
@@ -256,7 +286,9 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, WKNa
     }
 
     private func pushComments() {
-        let list = comments.map { ["start": $0.start, "end": $0.end, "text": $0.text, "note": $0.note] as [String: Any] }
+        let list = comments.map {
+            ["start": $0.start, "end": $0.end, "selector": $0.selector, "text": $0.text, "note": $0.note] as [String: Any]
+        }
         let json = String(decoding: try! JSONSerialization.data(withJSONObject: list), as: UTF8.self)
         webView.evaluateJavaScript("mdv.setComments(\(json), \(jsString(generalNote)))")
     }
@@ -264,9 +296,14 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, WKNa
     private func promptText() -> String {
         var out = "Please make these changes to \((fileURL.path as NSString).abbreviatingWithTildeInPath):\n"
         for (n, c) in comments.enumerated() {
-            let lines = c.start == c.end ? "Line \(c.start)" : "Lines \(c.start)-\(c.end)"
+            let loc: String
+            if !c.selector.isEmpty {
+                loc = "`\(c.selector)`"
+            } else {
+                loc = c.start == c.end ? "Line \(c.start)" : "Lines \(c.start)-\(c.end)"
+            }
             let note = c.note.components(separatedBy: "\n").map { "   " + $0 }.joined(separator: "\n")
-            out += "\n\(n + 1). \(lines) (\"\(excerpt(c.text))\"):\n\(note)\n"
+            out += "\n\(n + 1). \(loc) (\"\(excerpt(c.text))\"):\n\(note)\n"
         }
         let note = generalNote.trimmingCharacters(in: .whitespacesAndNewlines)
         if !note.isEmpty { out += "\n\(note)\n" }
@@ -392,7 +429,7 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, WKNa
             let id = fragment.removingPercentEncoding ?? fragment
             webView.evaluateJavaScript(
                 "document.getElementById(\(jsString(id)))?.scrollIntoView({behavior: 'smooth'})")
-        } else if url.isFileURL, markdownExtensions.contains(url.pathExtension.lowercased()) {
+        } else if url.isFileURL, supportedExtensions.contains(url.pathExtension.lowercased()) {
             (NSApp.delegate as? AppDelegate)?.openFile(url)
         } else {
             NSWorkspace.shared.open(url)
@@ -451,7 +488,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func openDocument(_ sender: Any?) {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
-        panel.allowedContentTypes = markdownExtensions.compactMap { UTType(filenameExtension: $0) }
+        panel.allowedContentTypes = supportedExtensions.compactMap { UTType(filenameExtension: $0) }
         if panel.runModal() == .OK {
             panel.urls.forEach(openFile)
         } else if controllers.isEmpty {

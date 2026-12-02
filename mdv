@@ -1,6 +1,6 @@
 #!/bin/bash
-# mdv — open Markdown files in MDViewer.
-# Usage: mdv [file.md ...]
+# mdv — open Markdown and HTML files in MDViewer.
+# Usage: mdv [--theme tnblue|dark|light|auto] [file.md ...]
 set -euo pipefail
 
 for candidate in "$HOME/Applications/MDViewer.app" "/Applications/MDViewer.app" \
@@ -12,11 +12,29 @@ if [ -z "${APP:-}" ]; then
   exit 1
 fi
 
-for f in "$@"; do
-  if [ ! -f "$f" ]; then
-    echo "mdv: $f: no such file" >&2
-    exit 1
-  fi
+FILES=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --theme|-t)
+      defaults write com.local.mdviewer theme "$2"
+      shift 2
+      ;;
+    --theme=*)
+      defaults write com.local.mdviewer theme "${1#--theme=}"
+      shift
+      ;;
+    *)
+      if [ ! -f "$1" ]; then
+        echo "mdv: $1: no such file" >&2
+        exit 1
+      fi
+      FILES+=("$1")
+      shift
+      ;;
+  esac
 done
 
-exec open -a "$APP" "$@"
+if [ ${#FILES[@]} -eq 0 ]; then
+  exec open -a "$APP"
+fi
+exec open -a "$APP" "${FILES[@]}"

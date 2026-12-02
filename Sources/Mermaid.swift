@@ -151,7 +151,9 @@ private let mermaidScript = #"""
 
   async function render() {
     const gen = ++generation;
-    const theme = dark.matches ? 'dark' : 'default';
+    const explicit = document.documentElement.dataset.theme;
+    const isDark = explicit ? explicit !== 'light' : dark.matches;
+    const theme = isDark ? 'dark' : 'default';
     mermaid.initialize({
       startOnLoad: false, theme, securityLevel: 'strict', suppressErrorRendering: true,
       fontFamily: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif',
@@ -186,7 +188,7 @@ private let mermaidScript = #"""
 
 let mermaidStyles = """
 pre.mermaid { white-space: pre; }
-pre.mermaid.rendered { background: none; padding: 0; text-align: center; white-space: normal;
+pre.mermaid.rendered { background: none; border: 0; padding: 0; text-align: center; white-space: normal;
                        font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; }
 pre.mermaid.rendered { overflow: visible; }
 pre.mermaid.rendered svg { max-width: 100%; height: auto; }

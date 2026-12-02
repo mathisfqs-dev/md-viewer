@@ -18,7 +18,9 @@ let commentScript = #"""
   const isHTML = content === document.body;
   const post = (message) => window.webkit.messageHandlers.mdv.postMessage(message);
   const BLOCKS = 'p,h1,h2,h3,h4,h5,h6,pre,hr,li,tr';
-  let mouse = null, pending = null, pop = null, comments = [], toastTimer = null;
+  let mouse = null, pending = null, pop = null, comments = [], toastTimer = null, curFile = '';
+  const baseName = (f) => (f || '').split('/').pop();
+  const mine = (c) => c.file === curFile;
 
   const el = (tag, cls, text) => {
     const e = document.createElement(tag);
@@ -32,7 +34,7 @@ let commentScript = #"""
   };
   const isMdvUI = (node) => {
     const e = node && (node.nodeType === 1 ? node : node.parentElement);
-    return !!(e && e.closest('.mdv-pop, .mdv-panel, .mdv-toast'));
+    return !!(e && e.closest('.mdv-pop, .mdv-panel, .mdv-toast, .mdv-find, .mdv-back'));
   };
 
   // Source line range of a block; a list item excludes its nested list unless `inner` is inside it.
@@ -132,13 +134,13 @@ let commentScript = #"""
       const [start] = rangeOf(first, nodes[0]);
       const [, end] = rangeOf(last, nodes[nodes.length - 1]);
       close();
-      pending = { start, end: Math.max(start, end), selector: '', text };
+      pending = { start, end: Math.max(start, end), selector: '', text, file: curFile };
     } else if (isHTML) {
       const target = commonElement(nodes[0], nodes[nodes.length - 1]);
       const selector = target && selectorFor(target);
       if (!selector) return;
       close();
-      pending = { start: 0, end: 0, selector, text };
+      pending = { start: 0, end: 0, selector, text, file: curFile };
     } else {
       return;
     }
@@ -153,7 +155,7 @@ let commentScript = #"""
     const input = el('textarea');
     input.rows = 3;
     input.placeholder = 'What should change here?';
-    pop.append(el('div', 'mdv-quote', clip(text, 160)), input,
+    pop.append(el('div', 'mdv-for', '📄 ' + baseName(curFile)), el('div', 'mdv-quote', clip(text, 160)), input,
                el('div', 'mdv-hint', '↵ add  ·  ⇧↵ new line  ·  esc cancel'));
     document.body.append(pop);
 
@@ -249,6 +251,7 @@ let commentScript = #"""
   };
 
   function findTarget(c) {
+    if (!mine(c)) return null;
     if (c.selector) {
       try {
         const matches = [...content.querySelectorAll(c.selector)].filter(e => !isMdvUI(e));
@@ -291,11 +294,14 @@ let commentScript = #"""
       del.onclick = e => { e.stopPropagation(); post({ type: 'delete', index: i }); };
       const badge = el('span', 'mdv-lines', badgeText(c));
       badge.title = badgeText(c);
-      row.append(badge,
+      const file = el('span', 'mdv-file', baseName(c.file));
+      file.title = c.file;
+      if (!mine(c)) row.classList.add('mdv-other');
+      row.append(file, badge,
                  el('span', 'mdv-note', c.note),
                  el('span', 'mdv-excerpt', '“' + clip(c.text, 60) + '”'),
                  del);
-      row.onclick = () => reveal(c);
+      row.onclick = () => mine(c) ? reveal(c) : post({ type: 'openFile', file: c.file });
       list.append(row);
     });
     fitNote();
@@ -304,7 +310,7 @@ let commentScript = #"""
   function mark() {
     for (const b of content.querySelectorAll('.mdv-commented')) b.classList.remove('mdv-commented');
     for (const b of leafBlocks()) {
-      if (comments.some(c => !c.selector && overlaps(b, c))) b.classList.add('mdv-commented');
+      if (comments.some(c => mine(c) && !c.selector && overlaps(b, c))) b.classList.add('mdv-commented');
     }
     for (const c of comments) {
       if (!c.selector) continue;
@@ -313,10 +319,157 @@ let commentScript = #"""
     }
   }
 
+  const backBtn = el('button', 'mdv-back', '← Back');
+  backBtn.hidden = true;
+  backBtn.title = 'Back (⌘[)';
+  backBtn.onclick = () => post({ type: 'back' });
+  document.body.append(backBtn);
+
+  // Find in page (⌘F, ⌘G, ⇧⌘G, ⌘E)
+
+  const findBar = el('div', 'mdv-find');
+  findBar.hidden = true;
+  const findInput = el('input');
+  findInput.type = 'search';
+  findInput.placeholder = 'Find in page…';
+  findInput.spellcheck = false;
+  const findCount = el('span', 'mdv-find-count');
+  const findPrev = el('button', null, '▲');
+  findPrev.title = 'Previous (⇧⌘G)';
+  const findNext = el('button', null, '▼');
+  findNext.title = 'Next (⌘G)';
+  const findClose = el('button', 'mdv-del', '✕');
+  findClose.title = 'Close (Esc)';
+  findBar.append(findInput, findCount, findPrev, findNext, findClose);
+  document.body.append(findBar);
+
+  let findMatches = [], findIndex = -1;
+
+  function findClear() {
+    findMatches = [];
+    findIndex = -1;
+    findCount.textContent = '';
+    findBar.classList.remove('no-match');
+    if (window.CSS && CSS.highlights) {
+      CSS.highlights.delete('mdv-find');
+      CSS.highlights.delete('mdv-find-active');
+    }
+  }
+
+  function findUpdate(scroll = true) {
+    const q = findInput.value;
+    if (!q) { findClear(); return; }
+    const needle = q.toLowerCase();
+    const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
+    const matches = [];
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      if (isMdvUI(node)) continue;
+      const p = node.parentElement;
+      if (!p || p.closest('script, style, noscript') || !p.getClientRects().length) continue;
+      const hay = node.data.toLowerCase();
+      let pos = 0;
+      while ((pos = hay.indexOf(needle, pos)) !== -1) {
+        const r = document.createRange();
+        r.setStart(node, pos);
+        r.setEnd(node, pos + needle.length);
+        if (r.getClientRects().length) matches.push(r);
+        pos += needle.length;
+      }
+    }
+    findMatches = matches;
+    findBar.classList.toggle('no-match', matches.length === 0);
+    if (!matches.length) {
+      findIndex = -1;
+      findCount.textContent = '0/0';
+      if (window.CSS && CSS.highlights) {
+        CSS.highlights.delete('mdv-find');
+        CSS.highlights.delete('mdv-find-active');
+      }
+      return;
+    }
+    if (window.CSS && CSS.highlights) {
+      CSS.highlights.set('mdv-find', new Highlight(...matches));
+    }
+    if (findIndex < 0 || findIndex >= matches.length) {
+      // Pick the first match at or below the top of the viewport.
+      const firstVisible = matches.findIndex(r => r.getBoundingClientRect().top >= 0);
+      findIndex = firstVisible !== -1 ? firstVisible : 0;
+    }
+    findActivate(scroll);
+  }
+
+  function findActivate(scroll = true) {
+    if (!findMatches.length) return;
+    const active = findMatches[findIndex];
+    findCount.textContent = `${findIndex + 1}/${findMatches.length}`;
+    if (window.CSS && CSS.highlights) {
+      CSS.highlights.set('mdv-find-active', new Highlight(active));
+    }
+    if (scroll) {
+      const rect = active.getBoundingClientRect();
+      const pad = 80;
+      if (rect.top < pad || rect.bottom > innerHeight - pad) {
+        window.scrollTo({ top: Math.max(0, window.scrollY + rect.top - innerHeight / 3), behavior: 'smooth' });
+      }
+    }
+  }
+
+  function findStep(delta) {
+    if (findBar.hidden) { findOpen(); return; }
+    if (!findMatches.length) { findUpdate(true); return; }
+    findIndex = (findIndex + delta + findMatches.length) % findMatches.length;
+    findActivate(true);
+  }
+
+  function findOpen(seed) {
+    findBar.hidden = false;
+    const sel = (typeof seed === 'string' && seed) ? seed : getSelection().toString().trim();
+    if (sel && !sel.includes('\n')) {
+      findInput.value = sel;
+      findIndex = -1;
+    }
+    findUpdate(true);
+    findInput.focus();
+    findInput.select();
+  }
+
+  function findHide() {
+    findBar.hidden = true;
+    findClear();
+    findInput.blur();
+  }
+
+  findInput.addEventListener('input', () => { findIndex = -1; findUpdate(true); });
+  findInput.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      findHide();
+    } else if (e.key === 'Enter' && !e.isComposing) {
+      e.preventDefault();
+      findStep(e.shiftKey ? -1 : 1);
+    }
+  });
+  findPrev.onclick = () => { findStep(-1); findInput.focus(); };
+  findNext.onclick = () => { findStep(1); findInput.focus(); };
+  findClose.onclick = () => findHide();
+
   window.mdv = {
     begin,
-    setComments(list, generalNote) {
+    findOpen,
+    findNext: () => findStep(1),
+    findPrev: () => findStep(-1),
+    findUseSelection() {
+      const sel = getSelection().toString().trim();
+      if (sel) findOpen(sel);
+      else findOpen();
+    },
+    setBackVisible(visible) {
+      backBtn.hidden = !visible;
+    },
+    setComments(list, generalNote, file) {
       comments = list;
+      curFile = file;
       // Don't overwrite what's being typed, except when the note was cleared (copy / clear).
       if (document.activeElement !== noteBox || generalNote === '') {
         note = generalNote;
@@ -324,13 +477,15 @@ let commentScript = #"""
       }
       renderPanel();
       mark();
+      if (!findBar.hidden) findUpdate(false);
     },
     focusNote() {
       panel.hidden = false;
       noteBox.focus();
       renderPanel();
     },
-    toast(message) {
+    toast(message, isError) {
+      toastEl.classList.toggle('error', !!isError);
       toastEl.textContent = message;
       toastEl.classList.add('show');
       clearTimeout(toastTimer);
@@ -350,6 +505,8 @@ let commentStyles = """
           --mdv-border: #3d444d; --mdv-code-bg: #151b23; }
 }
 ::highlight(mdv-pending) { background-color: rgba(245, 158, 11, .4); }
+::highlight(mdv-find) { background-color: rgba(250, 204, 21, .35); }
+::highlight(mdv-find-active) { background-color: rgba(249, 115, 22, .75); color: #ffffff; }
 .mdv-commented { background-color: var(--mdv-tint) !important; box-shadow: 0 0 0 4px var(--mdv-tint);
                  border-radius: 4px; }
 .mdv-flash { outline: 2px solid var(--mdv-accent) !important; outline-offset: 4px; border-radius: 4px; }
@@ -359,6 +516,11 @@ let commentStyles = """
            border: 1px solid var(--border, var(--mdv-border)); border-radius: 10px;
            box-shadow: 0 10px 30px rgba(0, 0, 0, .2);
            font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; }
+.mdv-for { font-size: 11px; font-weight: 600; color: var(--mdv-accent); margin-bottom: 6px;
+           white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mdv-file { font-size: 11px; font-weight: 600; white-space: nowrap; padding: 1px 6px; border-radius: 4px;
+            background: var(--code-bg, var(--mdv-code-bg)); border: 1px solid var(--border, var(--mdv-border)); }
+.mdv-list li.mdv-other { opacity: .6; }
 .mdv-quote { color: var(--muted, var(--mdv-muted)); border-left: 3px solid var(--mdv-accent); padding-left: 8px;
              margin-bottom: 8px; max-height: 4.2em; overflow: hidden; }
 .mdv-pop textarea { display: block; width: 100%; box-sizing: border-box; resize: vertical; padding: 6px 8px;
@@ -401,5 +563,34 @@ let commentStyles = """
              color: var(--bg, var(--mdv-bg)); background: var(--fg, var(--mdv-fg));
              font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; pointer-events: none;
              opacity: 0; transform: translate(-50%, 20px); transition: opacity .2s, transform .2s; }
+.mdv-toast.error { background: #dc2626; color: #fff; font-weight: 600; }
 .mdv-toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+.mdv-find { position: fixed; top: 12px; right: 16px; z-index: 2147483642; display: flex; align-items: center; gap: 4px;
+            padding: 5px 8px; background: var(--bg, var(--mdv-bg)); color: var(--fg, var(--mdv-fg));
+            border: 1px solid var(--border, var(--mdv-border)); border-radius: 8px;
+            box-shadow: 0 6px 20px rgba(0, 0, 0, .18);
+            font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; }
+.mdv-find[hidden] { display: none; }
+.mdv-find input { width: 190px; padding: 3px 7px; font: inherit; color: inherit;
+                  background: var(--code-bg, var(--mdv-code-bg));
+                  border: 1px solid var(--border, var(--mdv-border)); border-radius: 5px; outline: none; }
+.mdv-find input:focus { border-color: var(--mdv-accent); }
+.mdv-find.no-match input { border-color: #ef4444; }
+.mdv-find-count { min-width: 38px; text-align: right; padding: 0 4px; font-size: 11px;
+                  font-variant-numeric: tabular-nums; color: var(--muted, var(--mdv-muted)); }
+.mdv-find.no-match .mdv-find-count { color: #ef4444; }
+.mdv-find button { font: inherit; font-size: 11px; padding: 3px 7px; border-radius: 5px; cursor: pointer;
+                   color: var(--fg, var(--mdv-fg)); background: var(--code-bg, var(--mdv-code-bg));
+                   border: 1px solid var(--border, var(--mdv-border)); }
+.mdv-find button:hover { border-color: var(--mdv-accent); }
+.mdv-find button.mdv-del { border: none; background: none; color: var(--muted, var(--mdv-muted)); padding: 2px 5px; }
+
+.mdv-back { position: fixed; top: 12px; left: 16px; z-index: 2147483641; padding: 5px 10px;
+            background: var(--bg, var(--mdv-bg)); color: var(--fg, var(--mdv-fg));
+            border: 1px solid var(--border, var(--mdv-border)); border-radius: 7px;
+            box-shadow: 0 4px 14px rgba(0, 0, 0, .14); cursor: pointer;
+            font: 500 12px/1.3 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; }
+.mdv-back:hover { border-color: var(--mdv-accent); }
+.mdv-back[hidden] { display: none; }
 """

@@ -6,6 +6,33 @@ let markdownExtensions: Set<String> = ["md", "markdown", "mdown", "mkd", "mkdn",
 let htmlExtensions: Set<String> = ["html", "htm"]
 let supportedExtensions: Set<String> = markdownExtensions.union(htmlExtensions)
 
+enum Theme: String, CaseIterable {
+    case auto = "auto"
+    case light = "light"
+    case dark = "dark"
+    case tnblue = "tnblue"
+
+    var title: String {
+        switch self {
+        case .auto: return "System (Auto)"
+        case .light: return "GitHub Light"
+        case .dark: return "GitHub Dark"
+        case .tnblue: return "Tomorrow Night Blue"
+        }
+    }
+
+    static var current: Theme {
+        get {
+            guard let raw = UserDefaults.standard.string(forKey: "theme"),
+                  let t = Theme(rawValue: raw) else { return .dark }
+            return t
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: "theme")
+        }
+    }
+}
+
 // MARK: - Web view
 
 /// Adds "Comment on Selection…" to the right-click menu, and forwards trackpad pinches to the page
@@ -63,11 +90,15 @@ struct Comment {
     let selector: String
     let text: String
     let note: String
+    let file: String
 }
 
 final class DocumentWindowController: NSWindowController, NSWindowDelegate, WKNavigationDelegate,
                                       WKScriptMessageHandler, NSMenuItemValidation {
-    let fileURL: URL
+    private(set) var fileURL: URL
+    private let rootDirectoryURL: URL
+    private var backStack: [URL] = []
+    private var pendingFragment: String?
     var onClose: ((DocumentWindowController) -> Void)?
 
     private var isHTML: Bool {
@@ -97,6 +128,7 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, WKNa
 
     init(fileURL: URL) {
         self.fileURL = fileURL
+        self.rootDirectoryURL = fileURL.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
         pageURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("mdviewer-\(UUID().uuidString).html")
         let config = WKWebViewConfiguration()
@@ -106,9 +138,6 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, WKNa
             contentRect: NSRect(x: 0, y: 0, width: 880, height: 900),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false)
-        let directory = (fileURL.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath
-        window.title = "\(fileURL.lastPathComponent) — \(directory)"
-        window.representedURL = fileURL
         window.contentView = webView
         window.minSize = NSSize(width: 320, height: 240)
         super.init(window: window)
@@ -117,12 +146,17 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, WKNa
         webView.navigationDelegate = self
         let ucc = webView.configuration.userContentController
         ucc.add(WeakScriptMessageHandler(self), name: "mdv")
-        if isHTML {
-            let scriptSource = "window.__mdvCommentStyles = \(jsString(commentStyles));\n\(commentScript)"
-            ucc.addUserScript(WKUserScript(source: scriptSource, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
-        }
+        let scriptSource = "window.__mdvCommentStyles = \(jsString(commentStyles));\n\(commentScript)"
+        ucc.addUserScript(WKUserScript(source: scriptSource, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        updateWindowTitle()
         loadPage()
         watch()
+    }
+
+    private func updateWindowTitle() {
+        let directory = (fileURL.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath
+        window?.title = "\(fileURL.lastPathComponent) — \(directory)"
+        window?.representedURL = fileURL
     }
 
     required init?(coder: NSCoder) { fatalError("not supported") }
@@ -151,9 +185,10 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, WKNa
         }
         let base = fileURL.deletingLastPathComponent().absoluteString
         let body = renderedBody() // updates `revision`
+        let themeAttr = Theme.current == .auto ? "" : " data-theme=\"\(Theme.current.rawValue)\""
         let html = """
         <!doctype html>
-        <html><head><meta charset="utf-8">
+        <html\(themeAttr)><head><meta charset="utf-8">
         <base href="\(base)">
         <style>\(stylesheet)\(commentStyles)\(mermaidStyles)</style>
         </head><body><article id="content" data-revision="\(revision)">\(body)</article>
@@ -163,6 +198,15 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, WKNa
         """
         try? html.write(to: pageURL, atomically: true, encoding: .utf8)
         webView.loadFileURL(pageURL, allowingReadAccessTo: URL(fileURLWithPath: "/"))
+    }
+
+    func applyTheme(_ theme: Theme) {
+        guard !isHTML else { return }
+        if theme == .auto {
+            webView.evaluateJavaScript("delete document.documentElement.dataset.theme; window.mdvMermaid?.render();")
+        } else {
+            webView.evaluateJavaScript("document.documentElement.dataset.theme = \(jsString(theme.rawValue)); window.mdvMermaid?.render();")
+        }
     }
 
     /// Swaps the content in place so the scroll position is kept.
@@ -240,6 +284,7 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, WKNa
         switch item.action {
         case #selector(restoreComments(_:)): return undoBuffer != nil
         case #selector(copyPrompt(_:)): return hasPromptContent
+        case #selector(goBack(_:)): return !backStack.isEmpty
         default: return true
         }
     }
@@ -258,13 +303,18 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, WKNa
             return
         case "add":
             guard let text = body["text"] as? String, let note = body["note"] as? String else { return }
+            guard (body["file"] as? String) == fileURL.path else {
+                let name = ((body["file"] as? String) as NSString?)?.lastPathComponent ?? "another file"
+                webView.evaluateJavaScript("mdv.toast(\(jsString("Wrong file: this comment was for \(name), but \(fileURL.lastPathComponent) is open. Not added.")), true)")
+                return
+            }
             let selector = (body["selector"] as? String) ?? ""
             if !selector.isEmpty {
-                comments.append(Comment(start: 0, end: 0, selector: selector, text: text, note: note))
+                comments.append(Comment(start: 0, end: 0, selector: selector, text: text, note: note, file: fileURL.path))
             } else {
                 guard let start = body["start"] as? Int, let end = body["end"] as? Int else { return }
                 let lines = narrowedLines(start: start, end: end, selection: text)
-                comments.append(Comment(start: lines.lowerBound, end: lines.upperBound, selector: "", text: text, note: note))
+                comments.append(Comment(start: lines.lowerBound, end: lines.upperBound, selector: "", text: text, note: note, file: fileURL.path))
             }
             undoBuffer = nil
         case "delete":
@@ -277,8 +327,15 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, WKNa
             return
         case "clear":
             stashForUndo()
+        case "openFile":
+            if let path = body["file"] as? String, path != fileURL.path {
+                navigateInWindow(to: URL(fileURLWithPath: path), fragment: nil)
+            }
+            return
         case "copy":
             return copyPrompt(nil)
+        case "back":
+            return goBack(nil)
         default:
             return
         }
@@ -287,23 +344,30 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, WKNa
 
     private func pushComments() {
         let list = comments.map {
-            ["start": $0.start, "end": $0.end, "selector": $0.selector, "text": $0.text, "note": $0.note] as [String: Any]
+            ["start": $0.start, "end": $0.end, "selector": $0.selector, "text": $0.text, "note": $0.note, "file": $0.file] as [String: Any]
         }
         let json = String(decoding: try! JSONSerialization.data(withJSONObject: list), as: UTF8.self)
-        webView.evaluateJavaScript("mdv.setComments(\(json), \(jsString(generalNote)))")
+        webView.evaluateJavaScript("mdv.setComments(\(json), \(jsString(generalNote)), \(jsString(fileURL.path))); mdv.setBackVisible(\(!backStack.isEmpty));")
     }
 
     private func promptText() -> String {
-        var out = "Please make these changes to \((fileURL.path as NSString).abbreviatingWithTildeInPath):\n"
-        for (n, c) in comments.enumerated() {
-            let loc: String
-            if !c.selector.isEmpty {
-                loc = "`\(c.selector)`"
-            } else {
-                loc = c.start == c.end ? "Line \(c.start)" : "Lines \(c.start)-\(c.end)"
+        var out = "Comments:\n"
+        var n = 0
+        var files: [String] = []
+        for c in comments where !files.contains(c.file) { files.append(c.file) }
+        for file in files {
+            out += "\nIn \((file as NSString).abbreviatingWithTildeInPath):\n"
+            for c in comments where c.file == file {
+                n += 1
+                let loc: String
+                if !c.selector.isEmpty {
+                    loc = "`\(c.selector)`"
+                } else {
+                    loc = c.start == c.end ? "Line \(c.start)" : "Lines \(c.start)-\(c.end)"
+                }
+                let note = c.note.components(separatedBy: "\n").map { "   " + $0 }.joined(separator: "\n")
+                out += "\n\(n). \(loc) (\"\(excerpt(c.text))\"):\n\(note)\n"
             }
-            let note = c.note.components(separatedBy: "\n").map { "   " + $0 }.joined(separator: "\n")
-            out += "\n\(n + 1). \(loc) (\"\(excerpt(c.text))\"):\n\(note)\n"
         }
         let note = generalNote.trimmingCharacters(in: .whitespacesAndNewlines)
         if !note.isEmpty { out += "\n\(note)\n" }
@@ -392,6 +456,20 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, WKNa
         watcher = source
     }
 
+    // MARK: Find
+
+    @objc func showFindBar(_ sender: Any?) {
+        webView.evaluateJavaScript("mdv.findOpen()")
+    }
+
+    @objc func findNext(_ sender: Any?) {
+        webView.evaluateJavaScript("mdv.findNext()")
+    }
+
+    @objc func findPrevious(_ sender: Any?) {
+        webView.evaluateJavaScript("mdv.findPrev()")
+    }
+
     // MARK: Zoom
 
     @objc func zoomIn(_ sender: Any?) { webView.pageZoom = min(webView.pageZoom + 0.1, 3) }
@@ -414,11 +492,55 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, WKNa
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         pageLoaded = true
         pushComments()
+        if let fragment = pendingFragment {
+            pendingFragment = nil
+            webView.evaluateJavaScript(
+                "document.getElementById(\(jsString(fragment)))?.scrollIntoView({behavior: 'smooth'})")
+        }
+    }
+
+    @objc func goBack(_ sender: Any?) {
+        guard let prev = backStack.popLast() else { return }
+        switchToFile(prev, fragment: nil)
+    }
+
+    private func navigateInWindow(to target: URL, fragment: String?) {
+        backStack.append(fileURL)
+        switchToFile(target, fragment: fragment)
+    }
+
+    private func switchToFile(_ target: URL, fragment: String?) {
+        fileURL = target
+        pendingFragment = fragment
+        pageLoaded = false
+        shownData = nil
+        updateWindowTitle()
+        loadPage()
+        watch()
+    }
+
+    private func isInsideRootDirectory(_ url: URL) -> Bool {
+        let targetDir = url.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path
+        let rootPath = rootDirectoryURL.path
+        return targetDir == rootPath || targetDir.hasPrefix(rootPath + "/")
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        guard action.navigationType == .linkActivated, let url = action.request.url else {
+        guard let url = action.request.url else {
+            return decisionHandler(.cancel)
+        }
+
+        // Never allow remote navigation inside the viewer window; open clicked remote links externally.
+        if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" || scheme == "mailto" {
+            decisionHandler(.cancel)
+            if action.navigationType == .linkActivated || action.targetFrame?.isMainFrame == true {
+                NSWorkspace.shared.open(url)
+            }
+            return
+        }
+
+        guard action.navigationType == .linkActivated else {
             return decisionHandler(.allow)
         }
         decisionHandler(.cancel)
@@ -429,11 +551,43 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, WKNa
             let id = fragment.removingPercentEncoding ?? fragment
             webView.evaluateJavaScript(
                 "document.getElementById(\(jsString(id)))?.scrollIntoView({behavior: 'smooth'})")
-        } else if url.isFileURL, supportedExtensions.contains(url.pathExtension.lowercased()) {
-            (NSApp.delegate as? AppDelegate)?.openFile(url)
-        } else {
-            NSWorkspace.shared.open(url)
+            return
         }
+
+        if url.isFileURL {
+            var cleanComponents = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            let fragment = cleanComponents?.percentEncodedFragment?.removingPercentEncoding ?? url.fragment
+            cleanComponents?.fragment = nil
+            cleanComponents?.query = nil
+            var targetURL = (cleanComponents?.url ?? url).standardizedFileURL.resolvingSymlinksInPath()
+
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: targetURL.path, isDirectory: &isDir), isDir.boolValue {
+                for indexName in ["index.html", "index.htm", "README.md", "index.md"] {
+                    let candidate = targetURL.appendingPathComponent(indexName)
+                    if FileManager.default.fileExists(atPath: candidate.path) {
+                        targetURL = candidate.standardizedFileURL.resolvingSymlinksInPath()
+                        break
+                    }
+                }
+            }
+
+            if supportedExtensions.contains(targetURL.pathExtension.lowercased()),
+               FileManager.default.fileExists(atPath: targetURL.path),
+               isInsideRootDirectory(targetURL) {
+                if targetURL == fileURL {
+                    if let fragment {
+                        webView.evaluateJavaScript(
+                            "document.getElementById(\(jsString(fragment)))?.scrollIntoView({behavior: 'smooth'})")
+                    }
+                } else {
+                    navigateInWindow(to: targetURL, fragment: fragment)
+                }
+                return
+            }
+        }
+
+        NSWorkspace.shared.open(url)
     }
 }
 
@@ -444,7 +598,7 @@ private func jsString(_ s: String) -> String {
 
 // MARK: - App delegate
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var controllers: [DocumentWindowController] = []
     private var cascadePoint = NSPoint.zero
 
@@ -453,14 +607,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Support running the binary directly: MDViewer file.md
-        for arg in CommandLine.arguments.dropFirst() where !arg.hasPrefix("-") {
-            openFile(URL(fileURLWithPath: arg))
+        // Support running the binary directly: MDViewer [--theme tnblue] file.md
+        let args = Array(CommandLine.arguments.dropFirst())
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            if (arg == "--theme" || arg == "-t"), i + 1 < args.count {
+                if let t = Theme(rawValue: args[i + 1].lowercased()) { Theme.current = t }
+                i += 2
+                continue
+            } else if arg.hasPrefix("--theme=") {
+                let val = String(arg.dropFirst("--theme=".count)).lowercased()
+                if let t = Theme(rawValue: val) { Theme.current = t }
+                i += 1
+                continue
+            } else if !arg.hasPrefix("-") {
+                openFile(URL(fileURLWithPath: arg))
+            }
+            i += 1
         }
         NSApp.activate(ignoringOtherApps: true)
         DispatchQueue.main.async {
             if self.controllers.isEmpty { self.openDocument(nil) }
         }
+    }
+
+    @objc func selectTheme(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let theme = Theme(rawValue: raw) else { return }
+        Theme.current = theme
+        controllers.forEach { $0.applyTheme(theme) }
+    }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(selectTheme(_:)) {
+            item.state = (item.representedObject as? String) == Theme.current.rawValue ? .on : .off
+        }
+        return true
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -540,11 +722,28 @@ func buildMainMenu() -> NSMenu {
         item("Paste", #selector(NSText.paste(_:)), "v"),
         item("Select All", #selector(NSText.selectAll(_:)), "a"),
         .separator(),
+        item("Find…", #selector(DocumentWindowController.showFindBar(_:)), "f"),
+        item("Find Next", #selector(DocumentWindowController.findNext(_:)), "g"),
+        item("Find Previous", #selector(DocumentWindowController.findPrevious(_:)), "g", [.command, .shift]),
+        .separator(),
         item("Comment on Selection…", #selector(DocumentWindowController.commentOnSelection(_:)), "e"),
         item("General Note…", #selector(DocumentWindowController.editGeneralNote(_:)), "e", [.command, .shift]),
         item("Copy Prompt", #selector(DocumentWindowController.copyPrompt(_:)), "c", [.command, .shift]),
     ])
+    let themeMenu = NSMenu(title: "Theme")
+    for t in Theme.allCases {
+        let mi = NSMenuItem(title: t.title, action: #selector(AppDelegate.selectTheme(_:)), keyEquivalent: "")
+        mi.representedObject = t.rawValue
+        themeMenu.addItem(mi)
+    }
+    let themeHolder = NSMenuItem(title: "Theme", action: nil, keyEquivalent: "")
+    themeHolder.submenu = themeMenu
+
     submenu("View", [
+        item("Back", #selector(DocumentWindowController.goBack(_:)), "["),
+        .separator(),
+        themeHolder,
+        .separator(),
         item("Actual Size", #selector(DocumentWindowController.actualSize(_:)), "0"),
         item("Zoom In", #selector(DocumentWindowController.zoomIn(_:)), "="),
         item("Zoom In", #selector(DocumentWindowController.zoomIn(_:)), "+"),
@@ -562,18 +761,44 @@ func buildMainMenu() -> NSMenu {
 // MARK: - Styles
 
 let stylesheet = """
-:root { color-scheme: light dark; --fg: #1f2328; --muted: #59636e; --bg: #ffffff;
-        --border: #d1d9e0; --code-bg: #f6f8fa; --link: #0969da; }
-@media (prefers-color-scheme: dark) {
-  :root { --fg: #e6edf3; --muted: #9198a1; --bg: #0d1117; --border: #3d444d;
-          --code-bg: #151b23; --link: #4493f8; }
+:root, :root[data-theme="light"] {
+  color-scheme: light; --fg: #1f2328; --muted: #59636e; --bg: #ffffff;
+  --border: #d1d9e0; --code-bg: #f6f8fa; --link: #0969da;
+  --heading: var(--fg); --code-fg: var(--fg); --quote-border: var(--border);
 }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark; --fg: #e6edf3; --muted: #9198a1; --bg: #0d1117;
+    --border: #3d444d; --code-bg: #151b23; --link: #4493f8;
+    --heading: var(--fg); --code-fg: var(--fg); --quote-border: var(--border);
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark; --fg: #e6edf3; --muted: #9198a1; --bg: #0d1117;
+  --border: #3d444d; --code-bg: #151b23; --link: #4493f8;
+  --heading: var(--fg); --code-fg: var(--fg); --quote-border: var(--border);
+}
+:root[data-theme="tnblue"] {
+  color-scheme: dark;
+  --fg: #ffffff;
+  --muted: #7285b7;
+  --bg: #002451;
+  --border: #003f8e;
+  --code-bg: #001733;
+  --link: #bbdaff;
+  --heading: #ffeead;
+  --code-fg: #d1f1a9;
+  --quote-border: #003f8e;
+  --mdv-accent: #ff9da4;
+  --mdv-tint: rgba(255, 157, 164, .18);
+}
+:root[data-theme="tnblue"] ::selection { background: #003f8e; }
 html { background: var(--bg); }
 body { margin: 0; padding: 32px 40px 64px; color: var(--fg); background: var(--bg);
        font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
        -webkit-font-smoothing: antialiased; }
 article { max-width: 820px; margin: 0 auto; word-wrap: break-word; }
-h1, h2, h3, h4, h5, h6 { margin: 1.5em 0 0.6em; line-height: 1.25; font-weight: 600; }
+h1, h2, h3, h4, h5, h6 { margin: 1.5em 0 0.6em; line-height: 1.25; font-weight: 600; color: var(--heading, var(--fg)); }
 h1 { font-size: 2em; padding-bottom: .3em; border-bottom: 1px solid var(--border); }
 h2 { font-size: 1.5em; padding-bottom: .3em; border-bottom: 1px solid var(--border); }
 h3 { font-size: 1.25em; } h4 { font-size: 1em; } h5 { font-size: .875em; }
@@ -582,11 +807,11 @@ article > :first-child { margin-top: 0; }
 p, ul, ol, blockquote, pre { margin: 0 0 1em; }
 a { color: var(--link); text-decoration: none; } a:hover { text-decoration: underline; }
 code, pre { font: 0.875em/1.45 ui-monospace, "SF Mono", Menlo, monospace; }
-code { background: var(--code-bg); padding: .2em .4em; border-radius: 6px; }
-pre { background: var(--code-bg); padding: 16px; border-radius: 6px; overflow: auto; }
-pre code { background: none; padding: 0; font-size: 1em; }
-blockquote { margin-left: 0; padding: 0 1em; color: var(--muted); border-left: .25em solid var(--border); }
-ul, ol { padding-left: 2em; } li + li { margin-top: .25em; }
+code { background: var(--code-bg); color: var(--code-fg, var(--fg)); padding: .2em .4em; border-radius: 6px; }
+pre { background: var(--code-bg); color: var(--fg); padding: 16px; border-radius: 6px; overflow: auto; border: 1px solid var(--border); }
+pre code { background: none; color: inherit; padding: 0; font-size: 1em; }
+blockquote { margin-left: 0; padding: 0 1em; color: var(--muted); border-left: .25em solid var(--quote-border, var(--border)); }
+ul, ol { padding-left: 2em; } li + li { margin: .25em 0 0; }
 li > ul, li > ol { margin: .25em 0 0; }
 li.task { list-style: none; } li.task input { margin: 0 .3em 0 -1.4em; vertical-align: middle; }
 li.task input[data-task] { cursor: pointer; }
@@ -595,9 +820,9 @@ img { max-width: 100%; }
 table { display: block; width: max-content; max-width: 100%; overflow: auto; margin: 0 0 1em;
         border-collapse: collapse; }
 th, td { padding: 6px 13px; border: 1px solid var(--border); }
-th { font-weight: 600; }
+th { font-weight: 600; color: var(--heading, var(--fg)); }
 tbody tr:nth-child(2n) { background: var(--code-bg); }
-.error { color: #d1242f; }
+.error { color: #ff9da4; }
 """
 
 // MARK: - Entry point
